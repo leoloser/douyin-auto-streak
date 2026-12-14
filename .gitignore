@@ -7,3 +7,6 @@ screenshots/
 last_run_summary.json
 run_douyin_keep_streak*.bat
 .DS_Store
+.pytest_cache/
+/last_completed_date.csv
+/.last_completed_date.*.tmp

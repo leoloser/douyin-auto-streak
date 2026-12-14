@@ -2,6 +2,7 @@
 Douyin web streak helper for Microsoft Edge.
 
 What this script does:
+- skips the run before opening Edge if all friends were processed successfully today
 - opens the Douyin web private-message page
 - searches only the configured friend list
 - opens each chat
@@ -17,6 +18,7 @@ Important:
 
 from __future__ import annotations
 
+import csv
 import logging
 import json
 import os
@@ -25,7 +27,9 @@ import re
 import subprocess
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any, Iterable, Optional
 from urllib.error import URLError
 from urllib.request import urlopen
@@ -50,6 +54,10 @@ TARGET_FRIENDS = []
 
 # 本地私有配置文件。这个文件不会提交到 GitHub，用来保存你的真实好友名单。
 LOCAL_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.local.json")
+
+# 完成记录表：只保存最近一次全部处理成功的日期（单行单列 CSV）。
+# 固定在脚本旁边，避免快捷方式或计划任务使用不同的工作目录。
+LAST_COMPLETED_DATE_FILE = Path(__file__).resolve().with_name("last_completed_date.csv")
 
 # 发送的内容：默认只发一个“1”，用于维持聊天火花。
 MESSAGE_TO_SEND = "1"
@@ -1859,7 +1867,48 @@ def _open_chat_for_friend(driver: webdriver.Edge, target: TargetFriend) -> bool:
         return False
 
 
+def _load_last_completed_date() -> Optional[date]:
+    try:
+        with LAST_COMPLETED_DATE_FILE.open(encoding="utf-8-sig", newline="") as record:
+            rows = list(csv.reader(record))
+        if len(rows) != 1 or len(rows[0]) != 1:
+            raise ValueError("完成记录表应当只有一行一列日期")
+        return date.fromisoformat(rows[0][0].strip())
+    except FileNotFoundError:
+        return None
+    except (OSError, UnicodeError, csv.Error, ValueError) as exc:
+        log.warning("无法读取有效的完成日期，将正常执行脚本：%s", exc)
+        return None
+
+
+def _save_last_completed_date(completed_on: date) -> None:
+    # 写完临时文件再替换，避免中途退出时把上一次的日期清空。
+    temporary_path: Optional[Path] = None
+    try:
+        with NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="",
+            dir=LAST_COMPLETED_DATE_FILE.parent,
+            prefix=f".{LAST_COMPLETED_DATE_FILE.stem}.",
+            suffix=".tmp",
+            delete=False,
+        ) as record:
+            temporary_path = Path(record.name)
+            csv.writer(record).writerow([completed_on.isoformat()])
+        os.replace(temporary_path, LAST_COMPLETED_DATE_FILE)
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
 def run_once() -> list[TargetResult]:
+    # 必须在读取配置、清理/启动/接管 Edge 或发送消息之前检查。
+    today = date.today()
+    if _load_last_completed_date() == today:
+        log.info("今天（%s）已完整运行成功，跳过本次执行。", today.isoformat())
+        return []
+
     _load_local_config_once()
     started_at = datetime.now()
     driver: Optional[webdriver.Edge] = None
@@ -1875,6 +1924,14 @@ def run_once() -> list[TargetResult]:
                 TargetResult(friend=friend.confirm, ok=ok, detail="ok" if ok else "failed")
             )
             _sleep_random(BETWEEN_FRIENDS_MIN_SEC, BETWEEN_FRIENDS_MAX_SEC)
+        if DRY_RUN_OPEN_CHAT_ONLY:
+            log.info("自测模式未发送消息，不更新完成日期。")
+        elif results and all(item.ok for item in results):
+            completed_on = date.today()
+            _save_last_completed_date(completed_on)
+            log.info("全部好友处理成功，完成日期已更新为 %s。", completed_on.isoformat())
+        else:
+            log.warning("本次未全部成功，不更新完成日期，下次仍会正常执行。")
         return results
     except Exception as exc:
         error_detail = f"{type(exc).__name__}: {exc}"
