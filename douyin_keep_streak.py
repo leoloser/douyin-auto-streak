@@ -1904,8 +1904,16 @@ def _save_last_completed_date(completed_on: date) -> None:
 
 def run_once() -> list[TargetResult]:
     # 必须在读取配置、清理/启动/接管 Edge 或发送消息之前检查。
+    log.info("运行源码：%s", Path(__file__).resolve())
     today = date.today()
-    if _load_last_completed_date() == today:
+    last_completed = _load_last_completed_date()
+    log.info(
+        "每日完成检查：今天=%s，上次成功=%s，记录表=%s",
+        today.isoformat(),
+        last_completed.isoformat() if last_completed else "无有效记录",
+        LAST_COMPLETED_DATE_FILE,
+    )
+    if last_completed == today:
         log.info("今天（%s）已完整运行成功，跳过本次执行。", today.isoformat())
         return []
 
@@ -1916,6 +1924,7 @@ def run_once() -> list[TargetResult]:
     error_detail: Optional[str] = None
     try:
         targets = _configured_targets()
+        log.info("本次目标好友数量：%s", len(targets))
         driver = _build_driver()
         _open_message_page(driver)
         for friend in targets:

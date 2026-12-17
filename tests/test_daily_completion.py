@@ -87,6 +87,37 @@ class DailyCompletionTests(unittest.TestCase):
         self.build_driver.assert_not_called()
         self.open_chat.assert_not_called()
 
+    def test_startup_logs_source_and_date_check_even_when_skipped(self):
+        self.write_date(TODAY)
+
+        with self.assertLogs(streak.log, level="INFO") as captured:
+            self.assertEqual(streak.run_once(), [])
+
+        output = "\n".join(captured.output)
+        self.assertIn(str(Path(streak.__file__).resolve()), output)
+        self.assertIn(str(self.record), output)
+        self.assertIn(f"今天={TODAY.isoformat()}", output)
+        self.assertIn(f"上次成功={TODAY.isoformat()}", output)
+        self.assertIn("跳过本次执行", output)
+        self.assertNotIn("本次目标好友数量", output)
+        self.build_driver.assert_not_called()
+
+    def test_startup_logs_missing_record_and_loaded_target_count(self):
+        self.patch("TARGET_FRIENDS", ["默认好友"])
+
+        def load_config():
+            streak.TARGET_FRIENDS = FRIEND_NAMES.copy()
+
+        self.load_config.side_effect = load_config
+
+        with self.assertLogs(streak.log, level="INFO") as captured:
+            self.assertEqual(len(streak.run_once()), 4)
+
+        output = "\n".join(captured.output)
+        self.assertIn("上次成功=无有效记录", output)
+        self.assertIn("本次目标好友数量：4", output)
+        self.assert_recorded(TODAY)
+
     def test_yesterdays_record_runs_and_is_replaced_instead_of_appended(self):
         self.write_date(YESTERDAY)
 

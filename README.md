@@ -23,6 +23,21 @@
 python -m unittest discover -s tests -v
 ```
 
+## 核对实际运行的版本
+
+更新仓库后，还需确认桌面快捷方式及 Windows 任务计划指向的目录已经更新。多个副本各自读取旁边的 `config.local.json` 和 `last_completed_date.csv`；更新一个目录不会自动修改另一个目录。
+
+启动时控制台首先显示“运行源码”和“每日完成检查”，列出实际脚本路径、今天、上次成功日期及记录表路径。需要执行时，还会在读取本地配置后显示“本次目标好友数量”。当天已完成时直接显示跳过，不加载名单或启动浏览器。
+
+如需检查任务计划，在 PowerShell 运行：
+
+```powershell
+(Get-ScheduledTask -TaskName "抖音续火花脚本").Actions |
+    Select-Object Execute, Arguments, WorkingDirectory
+```
+
+以实际启动目录为准核对源码及私有名单，并在该目录验证；不要仅凭其他副本或 GitHub 上的提交判断本机运行版本。
+
 ## 你要改的地方
 
 - `douyin_keep_streak.py` 顶部的 `TARGET_FRIENDS`，这里填写聊天列表能搜到的昵称
