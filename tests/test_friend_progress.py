@@ -247,31 +247,45 @@ class DailyCompletionTests(unittest.TestCase):
 class SendConfirmationTests(unittest.TestCase):
     def setUp(self):
         self.driver = MagicMock()
-        self.box = MagicMock()
+        self.friend = streak.TargetFriend("测试好友", "测试好友")
 
-    def test_click_without_new_bubble_is_failure(self):
-        with patch.object(streak, "_wait_for_outgoing_message", return_value=False):
-            self.assertFalse(streak._confirm_message_sent(self.driver, self.box, "1", 2))
+    def test_no_new_server_id_is_failure(self):
+        with patch.object(streak, "_wait_for_server_message", return_value=None), patch.object(streak, "_reopen_and_confirm_id") as reopen:
+            self.assertFalse(streak._confirm_message_sent(self.driver, "1", {"100"}, self.friend))
+        reopen.assert_not_called()
+
+    def test_reopened_chat_must_contain_exact_new_id(self):
+        with patch.object(streak, "_wait_for_server_message", return_value="200"), patch.object(streak, "_reopen_and_confirm_id", return_value=False) as reopen:
+            self.assertFalse(streak._confirm_message_sent(self.driver, "1", {"100"}, self.friend))
+        reopen.assert_called_once_with(self.driver, self.friend, "200", "1")
+
+    def test_new_id_survives_reload_is_success(self):
+        with patch.object(streak, "_wait_for_server_message", return_value="200"), patch.object(streak, "_reopen_and_confirm_id", return_value=True):
+            self.assertTrue(streak._confirm_message_sent(self.driver, "1", {"100"}, self.friend))
+
+    def test_unchanged_count_with_replaced_old_message_confirms_new_id(self):
+        with patch.object(streak, "_matching_server_ids", return_value={"200", "300"}), patch.object(streak.time, "monotonic", side_effect=[0, 0]):
+            self.assertEqual(streak._wait_for_server_message(self.driver, "1", {"100", "200"}), "300")
+
+    def test_same_old_ids_cannot_confirm_a_new_send(self):
+        with patch.object(streak, "_matching_server_ids", return_value={"100"}), patch.object(streak.time, "monotonic", side_effect=[0, 0, 20]), patch.object(streak.time, "sleep"):
+            self.assertIsNone(streak._wait_for_server_message(self.driver, "1", {"100"}))
+
+    def test_reopen_selects_target_and_does_not_compare_visible_counts(self):
+        rows = [{"id":"200", "text":"1", "outgoing":True, "settled":True}]
+        with patch.object(streak, "_open_existing_chat_from_left_list", return_value=object()) as reopen, patch.object(streak, "_server_message_snapshot", return_value=rows):
+            self.assertTrue(streak._reopen_and_confirm_id(self.driver, self.friend, "200", "1"))
+        reopen.assert_called_once_with(self.driver, self.friend)
         self.driver.refresh.assert_not_called()
 
-    def test_optimistic_bubble_disappears_after_refresh_is_failure(self):
-        with patch.object(streak, "_wait_for_outgoing_message", side_effect=[True, False]), patch.object(streak, "_wait_for_message_box", return_value=self.box):
-            self.assertFalse(streak._confirm_message_sent(self.driver, self.box, "1", 2))
-        self.driver.refresh.assert_called_once()
+    def test_reload_showing_only_old_identical_text_is_failure(self):
+        rows = [{"id":"100", "text":"1", "outgoing":True, "settled":True}]
+        with patch.object(streak, "_open_existing_chat_from_left_list", return_value=object()), patch.object(streak, "_server_message_snapshot", return_value=rows), patch.object(streak.time, "monotonic", side_effect=[0, 0, 20]), patch.object(streak.time, "sleep"):
+            self.assertFalse(streak._reopen_and_confirm_id(self.driver, self.friend, "200", "1"))
 
-    def test_persisted_bubble_without_today_evidence_is_failure(self):
-        with patch.object(streak, "_wait_for_outgoing_message", return_value=True), patch.object(streak, "_wait_for_message_box", return_value=self.box), patch.object(streak, "_chat_has_today_activity", return_value=(False, "old")):
-            self.assertFalse(streak._confirm_message_sent(self.driver, self.box, "1", 2))
-
-    def test_persisted_new_today_bubble_is_success(self):
-        with patch.object(streak, "_wait_for_outgoing_message", return_value=True) as wait, patch.object(streak, "_wait_for_message_box", return_value=self.box), patch.object(streak, "_chat_has_today_activity", return_value=(True, "today outgoing")):
-            self.assertTrue(streak._confirm_message_sent(self.driver, self.box, "1", 2))
-        self.assertEqual(wait.call_count, 2)
-        self.driver.refresh.assert_called_once()
-
-    def test_unchanged_bubble_count_never_confirms_success(self):
-        with patch.object(streak, "_outgoing_message_count", return_value=2), patch.object(streak.time, "monotonic", side_effect=[0, 0, 20]), patch.object(streak.time, "sleep"):
-            self.assertFalse(streak._wait_for_outgoing_message(self.driver, self.box, "1", 2))
+    def test_reload_missing_chat_box_is_failure(self):
+        with patch.object(streak, "_open_existing_chat_from_left_list", return_value=None):
+            self.assertFalse(streak._reopen_and_confirm_id(self.driver, self.friend, "200"))
 
 
 class OpenChatResultTests(unittest.TestCase):
@@ -288,7 +302,7 @@ class OpenChatResultTests(unittest.TestCase):
         for name in ("_click_message_button_for_target", "_insert_message_text", "_click_send_button"):
             self.stack.enter_context(patch.object(streak, name, return_value=True))
         self.stack.enter_context(patch.object(streak, "_save_failure_screenshot"))
-        self.stack.enter_context(patch.object(streak, "_outgoing_message_count", return_value=2))
+        self.stack.enter_context(patch.object(streak, "_matching_server_ids", return_value={"100"}))
         self.confirm = self.stack.enter_context(patch.object(streak, "_confirm_message_sent", return_value=False))
 
     def test_send_action_without_confirmation_cannot_return_success(self):
@@ -304,10 +318,11 @@ class OpenChatResultTests(unittest.TestCase):
             self.assertFalse(streak._open_chat_for_friend(self.driver, self.friend))
         self.confirm.assert_not_called()
 
-    def test_existing_today_message_requires_refresh_recheck(self):
-        with patch.object(streak, "SKIP_IF_TODAY_ALREADY_ACTIVE", True), patch.object(streak, "_left_list_shows_today_activity", return_value=(False, "")), patch.object(streak, "_chat_has_today_activity", side_effect=[(True, "optimistic"), (False, "gone")]):
+    def test_existing_today_message_requires_reopening_same_target(self):
+        with patch.object(streak, "SKIP_IF_TODAY_ALREADY_ACTIVE", True), patch.object(streak, "_left_list_shows_today_activity", return_value=(False, "")), patch.object(streak, "_today_server_message_id", return_value="200"), patch.object(streak, "_reopen_and_confirm_id", return_value=False) as reopen:
             self.assertFalse(streak._open_chat_for_friend(self.driver, self.friend))
-        self.driver.refresh.assert_called_once()
+        reopen.assert_called_once_with(self.driver, self.friend, "200")
+        self.confirm.assert_not_called()
 
 
 if __name__ == "__main__":

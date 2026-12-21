@@ -1,53 +1,41 @@
-// Offline DOM fixture: no browser, network or real account.
+// Offline fixtures based on the observed public DOM schema; no account data.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const input = JSON.parse(fs.readFileSync(0, 'utf8'));
-global.innerWidth = 1200;
-global.window = { innerWidth: 1200 };
-global.getComputedStyle = () => ({ display: 'block', visibility: 'visible' });
-function element(text, x, y, width, height) {
+const snapshot = new Function(input.snapshot);
+function row(id, text, outgoing, label, y, status = '') {
+  const content = { innerText: text, textContent: text };
   return {
-    innerText: text, textContent: text, children: [], parentElement: null,
-    getAttribute: () => '', querySelector: () => null,
-    getBoundingClientRect: () => ({ left: x, top: y, width, height, right: x + width, bottom: y + height }),
+    getAttribute: name => name === 'data-message-server-id' ? id : null,
+    getBoundingClientRect: () => ({ top: y }),
+    querySelector: selector => {
+      if (selector === '[data-e2e="msg-item-content"]') return content;
+      if (selector === '[class*="MessageBoxTime"]') return label ? { innerText: label } : null;
+      if (selector === '[class*="messageMessageBoxcontentBox"][class*="isFromMe"]') return outgoing ? {} : null;
+      if (selector === '[class*="ContentSide"]') return { innerText: status, getAttribute: () => '' };
+      return null;
+    },
   };
 }
-const box = element('', 500, 700, 650, 40);
-function fixture(label, outgoing, state = '', copies = 1) {
-  const nodes = [];
-  if (label) nodes.push(element(label, 760, 150, 80, 20));
-  for (let i = 0; i < copies; i++) {
-    const message = element('1', outgoing ? 1000 : 450, 220 + i * 70, 70, 30);
-    const row = element('1 ' + state, outgoing ? 950 : 420, 210 + i * 70, 200, 55);
-    row.children = [message];
-    message.parentElement = row;
-    nodes.push(message);
-  }
-  global.document = { querySelectorAll: selector => selector === 'img,video,canvas' ? [] : nodes };
-}
-const scan = new Function(input.scan);
-const count = new Function(input.count);
-const todayTokens = ['2026-12-21'];
 const cases = [
-  { label: '今天 10:00', outgoing: true, ok: true, count: 1 },
-  { label: '2026-12-21 10:00', outgoing: true, ok: true, count: 1 },
-  { label: '今天 10:00', outgoing: false, ok: false, count: 0 },
-  { label: '昨天 23:00', outgoing: true, ok: false, count: 1 },
-  { label: '', outgoing: true, ok: false, count: 1 },
-  { label: '今天 10:00', outgoing: true, state: '发送失败', ok: false, count: 0 },
-  { label: '今天 10:00', outgoing: true, state: '发送中', ok: false, count: 0 },
-  { label: '今天 10:00', outgoing: true, state: '未送达', ok: false, count: 0 },
-  { label: '今天 10:00', outgoing: true, copies: 2, ok: true, count: 2 },
+  row('90071992547409931', '1', true, '5分钟前', -500),
+  row('90071992547409932', '1', true, '刚刚', 500),
+  row('90071992547409933', '1', false, '刚刚', 400),
+  row('90071992547409934', '1', true, '刚刚', 300, '发送失败'),
+  row('90071992547409935', '1', true, '刚刚', 200, '发送中'),
+  row('90071992547409936', '1', true, '刚刚', 100, '未送达'),
+  row('0', '1', true, '刚刚', 90),
+  row('local-temp', '1', true, '刚刚', 80),
 ];
-for (const c of cases) {
-  fixture(c.label, c.outgoing, c.state, c.copies);
-  assert.equal(scan(box, todayTokens, true).ok, c.ok, JSON.stringify(c));
-  assert.equal(count(box, '1'), c.count, JSON.stringify(c));
+global.document = { querySelectorAll: () => cases };
+const result = snapshot();
+const byId = new Map(result.map(message => [message.id, message]));
+assert.equal(byId.get('90071992547409931').settled, true);
+assert.equal(byId.get('90071992547409932').settled, true);
+assert.equal(byId.get('90071992547409933').outgoing, false);
+for (const id of ['90071992547409934','90071992547409935','90071992547409936','0','local-temp']) {
+  assert.equal(byId.get(id).settled, false, id);
 }
-// A sender container plus its same-text child must count as one bubble.
-const leaf = element('1', 1000, 250, 70, 30);
-const parent = element('1', 990, 245, 90, 40);
-parent.children = [leaf]; leaf.parentElement = parent;
-global.document = { querySelectorAll: () => [parent, leaf] };
-assert.equal(count(box, '1'), 1);
-console.log('10 offline DOM scenarios passed');
+assert.equal(result[0].id, '90071992547409931');
+assert.notEqual(result[0].id, '90071992547409932');
+console.log('server-ID DOM scenarios passed');

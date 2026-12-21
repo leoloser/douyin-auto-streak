@@ -1329,6 +1329,7 @@ def _find_recent_chat_row(driver: webdriver.Edge, target_name: str):
       if (rect.left < -5 || rect.left > window.innerWidth * 0.45) continue;
       if (rect.width < 180 || rect.width > window.innerWidth * 0.45) continue;
       if (rect.height < 42 || rect.height > 130) continue;
+      if (!hasTargetNameChild(el)) continue;
 
       let score = 0;
       if (hasTargetNameChild(el)) score += 100;
@@ -1533,298 +1534,101 @@ def _wait_until_chat_ready(driver: webdriver.Edge) -> None:
     raise TimeoutException("等待登录或聊天页面加载超时")
 
 
-def _chat_has_today_activity(
-    driver: webdriver.Edge,
-    message_box,
-    latest_row_indicates_today: bool = False,
-) -> tuple[bool, str]:
-    """Return whether the visible chat history already shows today's outgoing activity."""
-    today = datetime.now()
-    today_tokens = [
-        today.strftime("%Y-%m-%d"),
-        today.strftime("%Y/%m/%d"),
-        today.strftime("%m/%d"),
-        today.strftime("%-m/%-d") if os.name != "nt" else f"{today.month}/{today.day}",
-        f"{today.month}月{today.day}日",
-    ]
-    script = """
-    const messageBox = arguments[0];
-    const todayTokens = arguments[1] || [];
-    const latestRowIndicatesToday = Boolean(arguments[2]);
-    if (!messageBox) return { ok: false, reason: '没有输入框，无法扫描聊天区' };
+def _server_message_snapshot(driver: webdriver.Edge) -> list[dict[str, Any]]:
+    """Read accepted server IDs and explicit sender flags, independent of viewport counts."""
+    rows = driver.execute_script(r"""
+      const norm = text => (text || '').replace(/\s+/g, ' ').trim();
+      return Array.from(document.querySelectorAll('[data-message-server-id]'))
+        .map(row => {
+          const content = row.querySelector('[data-e2e="msg-item-content"]');
+          const label = row.querySelector('[class*="MessageBoxTime"]');
+          const state = row.querySelector(
+            '[data-status="failed"],[data-status="sending"],[class*="send-fail"],[class*="sendFail"],[class*="sending"],[aria-label*="发送失败"],[title*="发送失败"],[aria-label*="发送中"]'
+          );
+          const statusArea = row.querySelector('[class*="ContentSide"]');
+          const statusText = statusArea ? [statusArea.innerText, statusArea.getAttribute('aria-label'), statusArea.getAttribute('title')].join(' ') : '';
+          const id = row.getAttribute('data-message-server-id') || '';
+          return {
+            id,
+            text: content ? norm(content.innerText || content.textContent) : '',
+            outgoing: Boolean(row.querySelector('[class*="messageMessageBoxcontentBox"][class*="isFromMe"]')),
+            settled: Boolean(content) && /^[0-9]+$/.test(id) && !/^0+$/.test(id) && !state && !/发送失败|发送中|重新发送|未送达/.test(statusText),
+            label: label ? norm(label.innerText || label.textContent) : '',
+            y: row.getBoundingClientRect().top,
+          };
+        }).sort((a, b) => a.y - b.y);
+    """)
+    if not isinstance(rows, list):
+        raise RuntimeError("服务器消息记录返回值无效")
+    segment_today = False
+    saw_label = False
+    last_clock: Optional[int] = None
+    for row in rows:
+        label = str(row.get("label") or "")
+        clock = re.search(r"(?:^|\s)([01]?\d|2[0-3]):([0-5]\d)(?:$|\s)", label)
+        minutes = int(clock[1]) * 60 + int(clock[2]) if clock else None
+        if label:
+            if re.fullmatch(r"(?:[01]?\d|2[0-3]):[0-5]\d", label):
+                # A clock after an old-date label stays old unless midnight rolled over.
+                segment_today = segment_today or not saw_label or (last_clock is not None and minutes < last_clock)
+            else:
+                segment_today = _text_indicates_today_activity(label)
+            last_clock = minutes
+            saw_label = True
+        row["today"] = segment_today
+    return rows
 
-    const boxRect = messageBox.getBoundingClientRect();
-    const leftLimit = Math.max(boxRect.left - 90, window.innerWidth * 0.34);
-    const rightLimit = window.innerWidth - 8;
-    const topLimit = 72;
-    const bottomLimit = Math.max(topLimit + 80, boxRect.top - 4);
 
-    const norm = (text) => (text || '').replace(/\\s+/g, ' ').trim();
-    const visible = (el) => {
-      if (!el) return false;
-      const style = getComputedStyle(el);
-      const rect = el.getBoundingClientRect();
-      return style.display !== 'none' &&
-        style.visibility !== 'hidden' &&
-        rect.width > 0 &&
-        rect.height > 0;
-    };
-    const inChatArea = (rect) => {
-      const cx = rect.left + rect.width / 2;
-      const cy = rect.top + rect.height / 2;
-      return cx >= leftLimit && cx <= rightLimit && cy >= topLimit && cy <= bottomLimit;
-    };
-    const chatWidth = Math.max(1, rightLimit - leftLimit);
-    const chatMid = leftLimit + chatWidth * 0.5;
-    const outgoingLeft = leftLimit + chatWidth * 0.56;
-    const timeOnlyPattern = /^(?:[01]?\\d|2[0-3]):[0-5]\\d$/;
-    const oldDatePattern = /(昨天|前天|周[一二三四五六日天]|星期[一二三四五六日天]|\\d{4}[年\\-/\\. ]\\d{1,2}[月\\-/\\. ]\\d{1,2}|\\d{1,2}[\\-/]\\d{1,2}|\\d{1,2}月\\d{1,2}日)/;
-    const todayMarkerPattern = /^(?:刚刚|\\d+\\s*(?:分钟前|秒前)|今天(?:\\s*(?:[01]?\\d|2[0-3]):[0-5]\\d)?)$/;
-    const escapedTodayTokens = todayTokens
-      .filter(Boolean)
-      .map((token) => token.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&'))
-      .join('|');
-    const currentDatePattern = escapedTodayTokens
-      ? new RegExp(`^(?:${escapedTodayTokens})(?:[ ]+(?:[01]?[0-9]|2[0-3]):[0-5][0-9])?$`)
-      : null;
-    const isProbablyTimeLabel = (item) => {
-      const centerX = item.x + item.width / 2;
-      return item.text.length <= 32 &&
-        item.height <= 42 &&
-        Math.abs(centerX - chatMid) <= chatWidth * 0.34;
-    };
-    const labelKind = (item) => {
-      if (!isProbablyTimeLabel(item)) return null;
-      if (todayMarkerPattern.test(item.text)) return 'today';
-      if (currentDatePattern && currentDatePattern.test(item.text)) return 'today';
-      if (oldDatePattern.test(item.text)) return 'old';
-      if (timeOnlyPattern.test(item.text)) return 'time';
-      return null;
-    };
-    const parseClockMinutes = (text) => {
-      const match = String(text || '').match(/(?:^|\\s)([01]?\\d|2[0-3]):([0-5]\\d)(?:\\s|$)/);
-      if (!match) return null;
-      return Number(match[1]) * 60 + Number(match[2]);
-    };
-    const hasSameTextChild = (el, text) => Array.from(el.children || [])
-      .some((child) => visible(child) && norm(child.innerText || child.textContent || '') === text);
-    const hasMedia = (el) => {
-      if (el.matches && el.matches('img,video,canvas')) return true;
-      return Boolean(el.querySelector && el.querySelector('img,video,canvas'));
-    };
-    const isMessageCandidate = (item) => {
-      if (labelKind(item)) return false;
-      if (item.text && hasSameTextChild(item.element, item.text)) return false;
-      if (!item.text && !item.hasMedia) return false;
-      if (item.text && item.text.length > 180) return false;
-      if (item.width > chatWidth * 0.72 || item.height > 420) return false;
-      if (item.text && /^(搜索|发送消息|发消息)$/.test(item.text)) return false;
-      return true;
-    };
-    const isOutgoingMessage = (item) => {
-      const centerX = item.x + item.width / 2;
-      return item.x >= outgoingLeft || centerX >= leftLimit + chatWidth * 0.68;
-    };
-
-    const textNodes = Array.from(document.querySelectorAll('div,span,p,time'))
-      .filter((el) => visible(el))
-      .map((el) => {
-        const rect = el.getBoundingClientRect();
-        return {
-          text: norm(el.innerText || el.textContent || ''),
-          x: rect.left,
-          y: rect.top,
-          width: rect.width,
-          height: rect.height,
-          centerY: rect.top + rect.height / 2,
-          hasMedia: false,
-          element: el,
-        };
-      })
-      .filter((item) => item.text && item.text.length <= 80 && inChatArea({
-        left: item.x,
-        top: item.y,
-        width: item.width,
-        height: item.height,
-      }))
-      .sort((a, b) => a.centerY - b.centerY);
-
-    const mediaNodes = Array.from(document.querySelectorAll('img,video,canvas'))
-      .filter((el) => visible(el))
-      .map((el) => {
-        const rect = el.getBoundingClientRect();
-        return {
-          text: norm(el.alt || el.innerText || el.textContent || ''),
-          x: rect.left,
-          y: rect.top,
-          width: rect.width,
-          height: rect.height,
-          centerY: rect.top + rect.height / 2,
-          hasMedia: true,
-          element: el,
-        };
-      })
-      .filter((item) => item.width >= 54 && item.height >= 54 && inChatArea({
-        left: item.x,
-        top: item.y,
-        width: item.width,
-        height: item.height,
-      }));
-
-    const events = textNodes.concat(mediaNodes)
-      .sort((a, b) => a.centerY - b.centerY || a.x - b.x);
-
-    let segment = 'unknown';
-    let todayIncomingCount = 0;
-    let todayOutgoingCount = 0;
-    let visibleOutgoingCount = 0;
-    let latestMessage = null;
-    let sawOldDateLabel = false;
-    let lastLabelMinutes = null;
-    for (const item of events) {
-      const kind = labelKind(item);
-      if (kind === 'old') {
-        segment = 'old';
-        sawOldDateLabel = true;
-        const minutes = parseClockMinutes(item.text);
-        if (minutes !== null) {
-          lastLabelMinutes = minutes;
-        }
-        continue;
-      }
-      if (kind === 'today') {
-        segment = 'today';
-        const minutes = parseClockMinutes(item.text);
-        if (minutes !== null) {
-          lastLabelMinutes = minutes;
-        }
-        continue;
-      }
-      if (kind === 'time') {
-        const minutes = parseClockMinutes(item.text);
-        if (segment === 'old') {
-          const rolledPastMidnight = sawOldDateLabel &&
-            lastLabelMinutes !== null &&
-            minutes !== null &&
-            minutes < lastLabelMinutes;
-          if (!rolledPastMidnight) {
-            if (minutes !== null) {
-              lastLabelMinutes = minutes;
-            }
-            continue;
-          }
-        }
-        segment = 'today';
-        if (minutes !== null) {
-          lastLabelMinutes = minutes;
-        }
-        continue;
-      }
-      if (!isMessageCandidate(item)) {
-        continue;
-      }
-      // 发送失败/发送中的气泡不能证明今天已经成功发送。
-      let row = item.element;
-      let unsettled = false;
-      for (let depth = 0; row && depth < 4; depth++, row = row.parentElement) {
-        const rect = row.getBoundingClientRect();
-        if (rect.height > Math.max(120, item.height + 60)) break;
-        const labels = [row.innerText, row.getAttribute('aria-label'), row.getAttribute('title')].join(' ');
-        if (/发送失败|发送中|重新发送|未送达/.test(labels) ||
-            row.querySelector('[data-status="failed"],[data-status="sending"],[class*="send-fail"],[class*="sendFail"],[class*="sending"],[aria-label*="发送失败"],[title*="发送失败"],[aria-label*="发送中"]')) {
-          unsettled = true;
-          break;
-        }
-      }
-      if (unsettled) continue;
-
-      const outgoing = isOutgoingMessage(item);
-      if (outgoing) {
-        visibleOutgoingCount += 1;
-      }
-      latestMessage = { outgoing, text: item.text || '图片/视频' };
-      if (segment === 'today') {
-        if (outgoing) {
-          todayOutgoingCount += 1;
-          const shown = item.text || '图片/视频';
-          return { ok: true, reason: `检测到今天我方消息：${shown}` };
-        }
-        todayIncomingCount += 1;
-      }
+def _matching_server_ids(driver, text: str) -> set[str]:
+    expected = " ".join(text.split())
+    return {
+        str(row["id"]) for row in _server_message_snapshot(driver)
+        if row["outgoing"] and row["settled"] and row["text"] == expected
     }
 
-    return {
-      ok: false,
-      reason: todayIncomingCount
-        ? `检测到今天对方消息 ${todayIncomingCount} 条，但未检测到今天我方消息`
-        : `未检测到今天我方消息（可见我方消息 ${visibleOutgoingCount} 条）`,
-    };
-    """
-    try:
-        result = driver.execute_script(script, message_box, today_tokens, latest_row_indicates_today)
-    except WebDriverException as exc:
-        return False, f"今日检测失败：{exc.msg.splitlines()[0]}"
 
-    if isinstance(result, dict):
-        return bool(result.get("ok")), str(result.get("reason") or "")
-    return False, "今日检测返回值异常"
+def _today_server_message_id(driver) -> Optional[str]:
+    rows = _server_message_snapshot(driver)
+    for row in reversed(rows):
+        if row["outgoing"] and row["settled"] and row["today"]:
+            return str(row["id"])
+    return None
 
 
-def _outgoing_message_count(driver: webdriver.Edge, message_box, text: str) -> int:
-    """Count visible matching outgoing bubbles without pending/failure indicators."""
-    return int(driver.execute_script(r"""
-      const box = arguments[0].getBoundingClientRect();
-      const norm = s => (s || '').replace(/\s+/g, ' ').trim();
-      const expected = norm(arguments[1]);
-      const left = Math.max(box.left - 90, innerWidth * .34);
-      const width = innerWidth - 8 - left;
-      const visible = el => {
-        const r = el.getBoundingClientRect(), s = getComputedStyle(el);
-        return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
-      };
-      const bubbles = Array.from(document.querySelectorAll('div,span,p'))
-        .filter(el => visible(el) && norm(el.innerText || el.textContent) === expected)
-        .filter(el => !Array.from(el.children).some(child => visible(child) && norm(child.innerText || child.textContent) === expected))
-        .filter(el => {
-          const r = el.getBoundingClientRect(), cx = r.left + r.width / 2;
-          if (r.top < 72 || r.bottom > box.top || r.width > width * .72) return false;
-          if (!(r.left >= left + width * .56 || cx >= left + width * .68)) return false;
-          let row = el;
-          for (let depth = 0; row && depth < 4; depth++, row = row.parentElement) {
-            const rr = row.getBoundingClientRect();
-            if (rr.height > Math.max(120, r.height + 60)) break;
-            const labels = [row.innerText, row.getAttribute('aria-label'), row.getAttribute('title')].join(' ');
-            if (/发送失败|发送中|重新发送|未送达/.test(labels) || row.querySelector(
-              '[data-status="failed"],[data-status="sending"],[class*="send-fail"],[class*="sendFail"],[class*="sending"],[aria-label*="发送失败"],[title*="发送失败"],[aria-label*="发送中"]'
-            )) return false;
-          }
-          return true;
-        });
-      return bubbles.length;
-    """, message_box, text))
-
-
-def _wait_for_outgoing_message(driver, message_box, text: str, previous_count: int) -> bool:
+def _wait_for_server_message(driver, text: str, previous_ids: set[str]) -> Optional[str]:
     deadline = time.monotonic() + SEND_CONFIRM_TIMEOUT_SEC
     while time.monotonic() < deadline:
-        if _outgoing_message_count(driver, message_box, text) > previous_count:
-            return True
+        new_ids = _matching_server_ids(driver, text) - previous_ids
+        if new_ids:
+            return sorted(new_ids)[-1]
         time.sleep(0.5)
+    return None
+
+
+def _reopen_and_confirm_id(driver, target: TargetFriend, message_id: str, text: Optional[str] = None) -> bool:
+    # Reloading /chat clears the selected chat. Explicitly reopen this target before checking.
+    message_box = _open_existing_chat_from_left_list(driver, target)
+    if not message_box:
+        log.warning("发送确认：重新进入目标会话失败，不会再次发送。")
+        return False
+    deadline = time.monotonic() + SEND_CONFIRM_TIMEOUT_SEC
+    while time.monotonic() < deadline:
+        rows = _server_message_snapshot(driver)
+        for row in rows:
+            if (str(row["id"]) == message_id and row["outgoing"] and row["settled"]
+                    and (text is None or row["text"] == " ".join(text.split()))):
+                return True
+        time.sleep(0.5)
+    log.warning("发送确认：目标会话未找到同一服务器消息编号，保留为未确认。")
     return False
 
 
-def _confirm_message_sent(driver, message_box, text: str, previous_count: int) -> bool:
-    # 点击发送只是动作；新气泡必须在刷新后仍存在，且属于今天我方的消息。
-    if not _wait_for_outgoing_message(driver, message_box, text, previous_count):
+def _confirm_message_sent(driver, text: str, previous_ids: set[str], target: TargetFriend) -> bool:
+    message_id = _wait_for_server_message(driver, text, previous_ids)
+    if not message_id:
+        log.warning("发送确认：未获得新增且无失败/发送中状态的服务器消息编号。")
         return False
-    driver.refresh()
-    refreshed_box = _wait_for_message_box(driver)
-    if not refreshed_box:
-        return False
-    if not _wait_for_outgoing_message(driver, refreshed_box, text, previous_count):
-        return False
-    confirmed_today, _ = _chat_has_today_activity(driver, refreshed_box)
-    return confirmed_today
+    return _reopen_and_confirm_id(driver, target, message_id, text)
 
 
 def _open_chat_for_friend(driver: webdriver.Edge, target: TargetFriend) -> bool:
@@ -1900,28 +1704,20 @@ def _open_chat_for_friend(driver: webdriver.Edge, target: TargetFriend) -> bool:
             raise TimeoutException("未找到消息输入框")
 
         if SKIP_IF_TODAY_ALREADY_ACTIVE:
-            already_active, reason = _chat_has_today_activity(
-                driver,
-                message_box,
-                latest_row_indicates_today=left_active,
-            )
-            if already_active:
-                driver.refresh()
-                message_box = _wait_for_message_box(driver)
-                if not message_box:
-                    return False
-                confirmed, reason = _chat_has_today_activity(driver, message_box)
+            message_id = _today_server_message_id(driver)
+            if message_id:
+                confirmed = _reopen_and_confirm_id(driver, target, message_id)
                 if confirmed:
-                    log.info("刷新确认今日已有我方消息，跳过发送：%s（%s）", target.confirm, reason)
-                    return True
-            log.info("未检测到今日续火花记录，准备发送：%s（%s）", target.confirm, reason)
+                    log.info("重进会话核对服务器编号，确认今日已发送：%s", target.confirm)
+                return confirmed
+            log.info("未检测到今日已确认的我方消息，准备发送：%s", target.confirm)
 
         if DRY_RUN_OPEN_CHAT_ONLY:
             log.info("自测模式：已打开 %s 的聊天框，不发送表情", target.confirm)
             return False
 
         message_text = _message_for_target(target)
-        previous_count = _outgoing_message_count(driver, message_box, message_text)
+        previous_ids = _matching_server_ids(driver, message_text)
         if not _insert_message_text(driver, message_box, message_text):
             raise RuntimeError("未能把消息内容插入消息输入框")
         time.sleep(0.5)
@@ -1934,10 +1730,10 @@ def _open_chat_for_friend(driver: webdriver.Edge, target: TargetFriend) -> bool:
             raise RuntimeError("未能确认发送动作完成")
 
         time.sleep(AFTER_SEND_WAIT_SEC)
-        if not _confirm_message_sent(driver, message_box, message_text, previous_count):
-            _save_failure_screenshot(driver, target.confirm, "发送后未通过刷新确认，不标记成功")
+        if not _confirm_message_sent(driver, message_text, previous_ids, target):
+            _save_failure_screenshot(driver, target.confirm, "发送后未通过服务器消息编号确认，不标记成功")
             return False
-        log.info("发送并刷新确认成功：%s", target.confirm)
+        log.info("发送并重进会话核对服务器编号成功：%s", target.confirm)
         return True
     except Exception as exc:  # noqa: BLE001
         log.exception("处理失败：%s", target.confirm)
