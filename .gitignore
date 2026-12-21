@@ -10,3 +10,5 @@ run_douyin_keep_streak*.bat
 .pytest_cache/
 /last_completed_date.csv
 /.last_completed_date.*.tmp
+/friend_daily_progress.csv
+/.friend_daily_progress.*.tmp

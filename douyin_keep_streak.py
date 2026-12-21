@@ -58,6 +58,8 @@ LOCAL_CONFIG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "co
 # 完成记录表：只保存最近一次全部处理成功的日期（单行单列 CSV）。
 # 固定在脚本旁边，避免快捷方式或计划任务使用不同的工作目录。
 LAST_COMPLETED_DATE_FILE = Path(__file__).resolve().with_name("last_completed_date.csv")
+FRIEND_PROGRESS_FILE = Path(__file__).resolve().with_name("friend_daily_progress.csv")
+SEND_CONFIRM_TIMEOUT_SEC = 15
 
 # 发送的内容：默认只发一个“1”，用于维持聊天火花。
 MESSAGE_TO_SEND = "1"
@@ -259,17 +261,17 @@ def _configured_targets() -> list[TargetFriend]:
             "并填写要续火花的好友昵称。"
         )
 
-    seen: set[str] = set()
+    seen: set[tuple[str, str]] = set()
     duplicates: set[str] = set()
     for target in targets:
-        key = target.confirm.casefold()
+        key = (target.search, target.confirm)
         if key in seen:
             duplicates.add(target.confirm)
         seen.add(key)
     if duplicates:
-        log.warning("好友配置里有重复确认昵称，会按列表顺序重复处理：%s", sorted(duplicates))
+        log.warning("好友配置重复，将合并重复目标：%s", sorted(duplicates))
 
-    return targets
+    return list({(target.search, target.confirm): target for target in targets}.values())
 
 
 def _message_for_target(_target: TargetFriend) -> str:
@@ -284,6 +286,7 @@ def _write_run_report(
     started_at: datetime,
     finished_at: datetime,
     error: Optional[str] = None,
+    expected_count: Optional[int] = None,
 ) -> None:
     try:
         report_dir = os.path.dirname(os.path.abspath(RUN_REPORT_PATH))
@@ -294,7 +297,13 @@ def _write_run_report(
             "started_at": started_at.isoformat(timespec="seconds"),
             "finished_at": finished_at.isoformat(timespec="seconds"),
             "duration_sec": round((finished_at - started_at).total_seconds(), 2),
-            "ok": error is None and ok_count == len(results),
+            "ok": (
+                error is None and not DRY_RUN_OPEN_CHAT_ONLY and bool(results)
+                and ok_count == len(results)
+                and (expected_count is None or ok_count == expected_count)
+            ),
+            "expected_count": expected_count,
+            "dry_run": DRY_RUN_OPEN_CHAT_ONLY,
             "success_count": ok_count,
             "failed_count": len(results) - ok_count,
             "error": error,
@@ -1576,7 +1585,7 @@ def _chat_has_today_activity(
       .map((token) => token.replace(/[.*+?^${}()|[\\]\\\\]/g, '\\\\$&'))
       .join('|');
     const currentDatePattern = escapedTodayTokens
-      ? new RegExp(`^(?:${escapedTodayTokens})(?:\\s+(?:[01]?\\d|2[0-3]):[0-5]\\d)?$`)
+      ? new RegExp(`^(?:${escapedTodayTokens})(?:[ ]+(?:[01]?[0-9]|2[0-3]):[0-5][0-9])?$`)
       : null;
     const isProbablyTimeLabel = (item) => {
       const centerX = item.x + item.width / 2;
@@ -1586,9 +1595,9 @@ def _chat_has_today_activity(
     };
     const labelKind = (item) => {
       if (!isProbablyTimeLabel(item)) return null;
-      if (oldDatePattern.test(item.text)) return 'old';
       if (todayMarkerPattern.test(item.text)) return 'today';
       if (currentDatePattern && currentDatePattern.test(item.text)) return 'today';
+      if (oldDatePattern.test(item.text)) return 'old';
       if (timeOnlyPattern.test(item.text)) return 'time';
       return null;
     };
@@ -1714,6 +1723,20 @@ def _chat_has_today_activity(
       if (!isMessageCandidate(item)) {
         continue;
       }
+      // 发送失败/发送中的气泡不能证明今天已经成功发送。
+      let row = item.element;
+      let unsettled = false;
+      for (let depth = 0; row && depth < 4; depth++, row = row.parentElement) {
+        const rect = row.getBoundingClientRect();
+        if (rect.height > Math.max(120, item.height + 60)) break;
+        const labels = [row.innerText, row.getAttribute('aria-label'), row.getAttribute('title')].join(' ');
+        if (/发送失败|发送中|重新发送|未送达/.test(labels) ||
+            row.querySelector('[data-status="failed"],[data-status="sending"],[class*="send-fail"],[class*="sendFail"],[class*="sending"],[aria-label*="发送失败"],[title*="发送失败"],[aria-label*="发送中"]')) {
+          unsettled = true;
+          break;
+        }
+      }
+      if (unsettled) continue;
 
       const outgoing = isOutgoingMessage(item);
       if (outgoing) {
@@ -1728,19 +1751,6 @@ def _chat_has_today_activity(
         }
         todayIncomingCount += 1;
       }
-    }
-
-    if (latestRowIndicatesToday && latestMessage) {
-      if (latestMessage.outgoing) {
-        return {
-          ok: true,
-          reason: `左侧列表显示今日最新动态，且最新可见消息在我方右侧：${latestMessage.text}`,
-        };
-      }
-      return {
-        ok: false,
-        reason: `左侧列表显示今日最新动态，但最新可见消息在对方左侧：${latestMessage.text}`,
-      };
     }
 
     return {
@@ -1758,6 +1768,63 @@ def _chat_has_today_activity(
     if isinstance(result, dict):
         return bool(result.get("ok")), str(result.get("reason") or "")
     return False, "今日检测返回值异常"
+
+
+def _outgoing_message_count(driver: webdriver.Edge, message_box, text: str) -> int:
+    """Count visible matching outgoing bubbles without pending/failure indicators."""
+    return int(driver.execute_script(r"""
+      const box = arguments[0].getBoundingClientRect();
+      const norm = s => (s || '').replace(/\s+/g, ' ').trim();
+      const expected = norm(arguments[1]);
+      const left = Math.max(box.left - 90, innerWidth * .34);
+      const width = innerWidth - 8 - left;
+      const visible = el => {
+        const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+        return r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden';
+      };
+      const bubbles = Array.from(document.querySelectorAll('div,span,p'))
+        .filter(el => visible(el) && norm(el.innerText || el.textContent) === expected)
+        .filter(el => !Array.from(el.children).some(child => visible(child) && norm(child.innerText || child.textContent) === expected))
+        .filter(el => {
+          const r = el.getBoundingClientRect(), cx = r.left + r.width / 2;
+          if (r.top < 72 || r.bottom > box.top || r.width > width * .72) return false;
+          if (!(r.left >= left + width * .56 || cx >= left + width * .68)) return false;
+          let row = el;
+          for (let depth = 0; row && depth < 4; depth++, row = row.parentElement) {
+            const rr = row.getBoundingClientRect();
+            if (rr.height > Math.max(120, r.height + 60)) break;
+            const labels = [row.innerText, row.getAttribute('aria-label'), row.getAttribute('title')].join(' ');
+            if (/发送失败|发送中|重新发送|未送达/.test(labels) || row.querySelector(
+              '[data-status="failed"],[data-status="sending"],[class*="send-fail"],[class*="sendFail"],[class*="sending"],[aria-label*="发送失败"],[title*="发送失败"],[aria-label*="发送中"]'
+            )) return false;
+          }
+          return true;
+        });
+      return bubbles.length;
+    """, message_box, text))
+
+
+def _wait_for_outgoing_message(driver, message_box, text: str, previous_count: int) -> bool:
+    deadline = time.monotonic() + SEND_CONFIRM_TIMEOUT_SEC
+    while time.monotonic() < deadline:
+        if _outgoing_message_count(driver, message_box, text) > previous_count:
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def _confirm_message_sent(driver, message_box, text: str, previous_count: int) -> bool:
+    # 点击发送只是动作；新气泡必须在刷新后仍存在，且属于今天我方的消息。
+    if not _wait_for_outgoing_message(driver, message_box, text, previous_count):
+        return False
+    driver.refresh()
+    refreshed_box = _wait_for_message_box(driver)
+    if not refreshed_box:
+        return False
+    if not _wait_for_outgoing_message(driver, refreshed_box, text, previous_count):
+        return False
+    confirmed_today, _ = _chat_has_today_activity(driver, refreshed_box)
+    return confirmed_today
 
 
 def _open_chat_for_friend(driver: webdriver.Edge, target: TargetFriend) -> bool:
@@ -1839,15 +1906,22 @@ def _open_chat_for_friend(driver: webdriver.Edge, target: TargetFriend) -> bool:
                 latest_row_indicates_today=left_active,
             )
             if already_active:
-                log.info("今日已续过，跳过发送：%s（%s）", target.confirm, reason)
-                return True
+                driver.refresh()
+                message_box = _wait_for_message_box(driver)
+                if not message_box:
+                    return False
+                confirmed, reason = _chat_has_today_activity(driver, message_box)
+                if confirmed:
+                    log.info("刷新确认今日已有我方消息，跳过发送：%s（%s）", target.confirm, reason)
+                    return True
             log.info("未检测到今日续火花记录，准备发送：%s（%s）", target.confirm, reason)
 
         if DRY_RUN_OPEN_CHAT_ONLY:
             log.info("自测模式：已打开 %s 的聊天框，不发送表情", target.confirm)
-            return True
+            return False
 
         message_text = _message_for_target(target)
+        previous_count = _outgoing_message_count(driver, message_box, message_text)
         if not _insert_message_text(driver, message_box, message_text):
             raise RuntimeError("未能把消息内容插入消息输入框")
         time.sleep(0.5)
@@ -1860,7 +1934,10 @@ def _open_chat_for_friend(driver: webdriver.Edge, target: TargetFriend) -> bool:
             raise RuntimeError("未能确认发送动作完成")
 
         time.sleep(AFTER_SEND_WAIT_SEC)
-        log.info("发送完成：%s", target.confirm)
+        if not _confirm_message_sent(driver, message_box, message_text, previous_count):
+            _save_failure_screenshot(driver, target.confirm, "发送后未通过刷新确认，不标记成功")
+            return False
+        log.info("发送并刷新确认成功：%s", target.confirm)
         return True
     except Exception as exc:  # noqa: BLE001
         log.exception("处理失败：%s", target.confirm)
@@ -1881,7 +1958,7 @@ def _load_last_completed_date() -> Optional[date]:
         return None
 
 
-def _save_last_completed_date(completed_on: date) -> None:
+def _atomic_write_csv(path: Path, rows: list[list[str]]) -> None:
     # 写完临时文件再替换，避免中途退出时把上一次的日期清空。
     temporary_path: Optional[Path] = None
     try:
@@ -1889,21 +1966,58 @@ def _save_last_completed_date(completed_on: date) -> None:
             mode="w",
             encoding="utf-8",
             newline="",
-            dir=LAST_COMPLETED_DATE_FILE.parent,
-            prefix=f".{LAST_COMPLETED_DATE_FILE.stem}.",
+            dir=path.parent,
+            prefix=f".{path.stem}.",
             suffix=".tmp",
             delete=False,
         ) as record:
             temporary_path = Path(record.name)
-            csv.writer(record).writerow([completed_on.isoformat()])
-        os.replace(temporary_path, LAST_COMPLETED_DATE_FILE)
+            csv.writer(record).writerows(rows)
+        os.replace(temporary_path, path)
     finally:
         if temporary_path is not None:
             temporary_path.unlink(missing_ok=True)
 
 
+def _save_last_completed_date(completed_on: date) -> None:
+    _atomic_write_csv(LAST_COMPLETED_DATE_FILE, [[completed_on.isoformat()]])
+
+
+def _load_friend_progress(on_day: date) -> dict[tuple[str, str], tuple[str, str]]:
+    try:
+        with FRIEND_PROGRESS_FILE.open(encoding="utf-8-sig", newline="") as record:
+            reader = csv.DictReader(record)
+            if reader.fieldnames != ["date", "search", "confirm", "status", "detail"]:
+                raise ValueError("逐人进度表表头无效")
+            progress = {}
+            for row in reader:
+                if None in row or any(value is None for value in row.values()):
+                    raise ValueError("逐人进度表列数无效")
+                if row["status"] not in {"pending", "success", "failed"}:
+                    raise ValueError("逐人进度状态无效")
+                if date.fromisoformat(row["date"]) == on_day:
+                    key = (row["search"], row["confirm"])
+                    if key in progress:
+                        raise ValueError("逐人进度表存在重复目标")
+                    progress[key] = (row["status"], row["detail"])
+            return progress
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError, UnicodeError, csv.Error) as exc:
+        log.warning("逐人进度无效，将重新确认目标：%s", exc)
+        return {}
+
+
+def _save_friend_progress(on_day, targets, progress) -> None:
+    rows = [["date", "search", "confirm", "status", "detail"]]
+    for friend in targets:
+        status, detail = progress.get((friend.search, friend.confirm), ("pending", "not_attempted"))
+        rows.append([on_day.isoformat(), friend.search, friend.confirm, status, detail])
+    _atomic_write_csv(FRIEND_PROGRESS_FILE, rows)
+
+
 def run_once() -> list[TargetResult]:
-    # 必须在读取配置、清理/启动/接管 Edge 或发送消息之前检查。
+    # 日期仅作总表；必须结合当前名单和逐人成功记录，才可跳过。
     log.info("运行源码：%s", Path(__file__).resolve())
     today = date.today()
     last_completed = _load_last_completed_date()
@@ -1913,36 +2027,62 @@ def run_once() -> list[TargetResult]:
         last_completed.isoformat() if last_completed else "无有效记录",
         LAST_COMPLETED_DATE_FILE,
     )
-    if last_completed == today:
-        log.info("今天（%s）已完整运行成功，跳过本次执行。", today.isoformat())
-        return []
-
     _load_local_config_once()
     started_at = datetime.now()
     driver: Optional[webdriver.Edge] = None
     results: list[TargetResult] = []
+    targets: list[TargetFriend] = []
+    browser_attempted = False
     error_detail: Optional[str] = None
     try:
         targets = _configured_targets()
-        log.info("本次目标好友数量：%s", len(targets))
-        driver = _build_driver()
-        _open_message_page(driver)
+        progress = _load_friend_progress(today)
         for friend in targets:
-            ok = _open_chat_for_friend(driver, friend)
-            results.append(
-                TargetResult(friend=friend.confirm, ok=ok, detail="ok" if ok else "failed")
-            )
-            _sleep_random(BETWEEN_FRIENDS_MIN_SEC, BETWEEN_FRIENDS_MAX_SEC)
+            cached_ok = progress.get((friend.search, friend.confirm), ("", ""))[0] == "success"
+            results.append(TargetResult(friend.confirm, cached_ok, "cached_success" if cached_ok else "not_attempted"))
+        pending = [index for index, result in enumerate(results) if not result.ok]
+        log.info("本次目标好友数量：%s，今日已确认成功：%s，待处理：%s", len(targets), len(targets) - len(pending), len(pending))
+        if pending and last_completed == today and not DRY_RUN_OPEN_CHAT_ONLY:
+            LAST_COMPLETED_DATE_FILE.unlink(missing_ok=True)
+            log.warning("总日期缺少当前名单的完整成功凭据，撤销总标记并补跑未确认目标。")
+        if not DRY_RUN_OPEN_CHAT_ONLY:
+            _save_friend_progress(today, targets, progress)
+        if pending:
+            browser_attempted = True
+            driver = _build_driver()
+            _open_message_page(driver)
+        for index in pending:
+            if date.today() != today:
+                log.warning("执行已跨天，停止本轮；下次按新日期重新确认全部目标。")
+                break
+            friend = targets[index]
+            try:
+                ok = _open_chat_for_friend(driver, friend)
+            except Exception:  # 单人失败不阻止其他未完成目标。
+                log.exception("目标处理异常：%s", friend.confirm)
+                ok = False
+            ok = bool(ok and not DRY_RUN_OPEN_CHAT_ONLY and date.today() == today)
+            detail = "verified_success" if ok else "unconfirmed"
+            results[index] = TargetResult(friend.confirm, ok, detail)
+            progress[(friend.search, friend.confirm)] = ("success" if ok else "failed", detail)
+            if not DRY_RUN_OPEN_CHAT_ONLY:
+                _save_friend_progress(today, targets, progress)
+            if date.today() != today:
+                break
+            if index != pending[-1]:
+                _sleep_random(BETWEEN_FRIENDS_MIN_SEC, BETWEEN_FRIENDS_MAX_SEC)
         if DRY_RUN_OPEN_CHAT_ONLY:
             log.info("自测模式未发送消息，不更新完成日期。")
-        elif results and all(item.ok for item in results):
-            completed_on = date.today()
-            _save_last_completed_date(completed_on)
-            log.info("全部好友处理成功，完成日期已更新为 %s。", completed_on.isoformat())
+        elif results and all(item.ok for item in results) and date.today() == today:
+            _save_last_completed_date(today)
+            log.info("今天（%s）全部目标均已确认成功，总日期已更新；后续运行跳过已成功目标。", today.isoformat())
         else:
+            if date.today() != today:
+                error_detail = "day_changed"
+                results = [TargetResult(item.friend, False, "day_changed") for item in results]
             log.warning("本次未全部成功，不更新完成日期，下次仍会正常执行。")
         return results
-    except Exception as exc:
+    except (Exception, KeyboardInterrupt) as exc:
         error_detail = f"{type(exc).__name__}: {exc}"
         raise
     finally:
@@ -1955,8 +2095,9 @@ def run_once() -> list[TargetResult]:
                 driver.quit()
             except Exception:  # noqa: BLE001
                 pass
-        _close_started_edge_process()
-        _write_run_report(results, started_at, datetime.now(), error_detail)
+        if browser_attempted:
+            _close_started_edge_process()
+        _write_run_report(results, started_at, datetime.now(), error_detail, expected_count=len(targets))
 
 
 def _next_run_time(hhmm: str) -> datetime:
@@ -1989,6 +2130,8 @@ def main() -> int:
         results = run_once()
         for item in results:
             logging.info("%s -> %s", item.friend, item.detail)
+        if not DRY_RUN_OPEN_CHAT_ONLY and (not results or not all(item.ok for item in results)):
+            return 1
     return 0
 
 
